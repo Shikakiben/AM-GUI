@@ -19,6 +19,8 @@ const EXPECTED_UI = ['toast', 'virtualList', 'settingsPanel', 'passwordPrompt', 
 describe('renderer boot (full page load)', () => {
   let window;
   let scripts;
+  let allScripts;
+  let electronCalls;
   let _dom;
 
   before(function () {
@@ -34,12 +36,13 @@ describe('renderer boot (full page load)', () => {
     });
     window = _dom.window;
 
+    electronCalls = [];
     window.electronAPI = new Proxy({}, {
       get(_t, prop) {
         if (prop === 'listAppsDetailed') {
           return () => Promise.resolve({ pmFound: true, all: [], installed: [], pmName: 'am', bundleChildOf: {} });
         }
-        return () => Promise.resolve(undefined);
+        return (...args) => { electronCalls.push({ prop, args }); return Promise.resolve(undefined); };
       }
     });
     window.Terminal = function () { return { open() {}, write() {}, reset() {}, clear() {}, loadAddon() {} }; };
@@ -49,6 +52,9 @@ describe('renderer boot (full page load)', () => {
     scripts = [...window.document.querySelectorAll('script[src]')]
       .map((s) => s.getAttribute('src'))
       .filter((src) => src && !/^https?:/i.test(src));
+    allScripts = [...window.document.querySelectorAll('script[src]')]
+      .map((s) => s.getAttribute('src'))
+      .filter(Boolean);
   });
 
   after(() => {
@@ -57,6 +63,15 @@ describe('renderer boot (full page load)', () => {
     _dom = null;
     window = null;
     scripts = null;
+    allScripts = null;
+  });
+
+  it('loads every script from disk, never from the network', () => {
+    // A remote <script> blocks the whole page while it is fetched. Behind a
+    // proxy that answers 407 (or simply offline) the window stayed blank: no
+    // translations, no tabs, no app list. Everything the UI needs ships with it.
+    const remote = allScripts.filter((src) => /^https?:/i.test(src));
+    assert.deepStrictEqual(remote, [], `index.html must not load scripts from the network: ${remote.join(', ')}`);
   });
 
   it('references only scripts that exist on disk', () => {
@@ -73,6 +88,14 @@ describe('renderer boot (full page load)', () => {
         `Script threw during load: ${src}`
       );
     }
+  });
+
+  it('tells the main process the page can receive messages', () => {
+    // Messages sent before this point are dropped by Electron without a word:
+    // the proxy password prompt was requested 2 s in and the renderer never saw
+    // it, so no dialog appeared and authentication failed silently.
+    const called = electronCalls.filter((c) => c.prop === 'notifyRendererReady');
+    assert.strictEqual(called.length, 1, 'the ready signal is sent exactly once');
   });
 
   it('registers all expected feature modules on window.features', () => {

@@ -82,6 +82,7 @@
     const detailsName = elements.detailsName || document.getElementById('detailsName');
     const detailsLong = elements.detailsLong || document.getElementById('detailsLong');
     const detailsInstallBtn = elements.detailsInstallBtn || document.getElementById('detailsInstallBtn');
+    const detailsLaunchBtn = elements.detailsLaunchBtn || document.getElementById('detailsLaunchBtn');
     const detailsUninstallBtn = elements.detailsUninstallBtn || document.getElementById('detailsUninstallBtn');
     const installStream = elements.installStream || document.getElementById('installStream');
     const installStreamElapsed = elements.installStreamElapsed || document.getElementById('installStreamElapsed');
@@ -147,7 +148,16 @@
       let archived = false;
       let obsolete = null;
       try {
-        const response = await fetch(url, { method: 'GET' });
+        // Without a bound, a proxy that accepts the connection and stays silent
+        // leaves "Fetching remote description..." on screen for ever.
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20000);
+        let response;
+        try {
+          response = await fetch(url, { method: 'GET', signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const data = await response.json();
         markdown = typeof data.description === 'string' ? data.description : '';
@@ -164,8 +174,12 @@
         archived = data.archived === true;
         obsolete = typeof data.obsolete === 'number' ? data.obsolete : null;
       } catch (error) {
-        const tMsg = typeof window.t === 'function' ? window.t('error.fetchFailed', { msg: error.message || error }) : null;
-        throw new Error(tMsg || ('Fetch failed: ' + (error.message || error)));
+        const tFn = typeof window.t === 'function' ? window.t : null;
+        // An aborted request is our own timeout, not a network refusal: say so,
+        // or the user reads a cryptic "aborted" with no way to act on it.
+        const isTimeout = error && (error.name === 'AbortError' || /abort/i.test(String(error.message || '')));
+        const tMsg = tFn ? tFn(isTimeout ? 'error.timeout' : 'error.fetchFailed', { msg: error.message || error }) : null;
+        throw new Error(tMsg || ((isTimeout ? 'Timed out: ' : 'Fetch failed: ') + (error.message || error)));
       }
       let shortDesc = '';
       let longDesc = '';
@@ -281,6 +295,16 @@
           detailsInstallBtn.setAttribute('aria-label', t('details.install'));
         }
         refreshAllInstallButtons();
+      }
+
+      // Launch button: an installed app can be started straight from here.
+      if (detailsLaunchBtn) {
+        detailsLaunchBtn.hidden = !isInstalledInScope;
+        detailsLaunchBtn.disabled = false;
+        detailsLaunchBtn.classList.remove('loading');
+        detailsLaunchBtn.textContent = t('details.launch');
+        detailsLaunchBtn.setAttribute('aria-label', t('details.launchAria', { name: label }));
+        detailsLaunchBtn.dataset.name = app.name;
       }
 
       updateScopeButtonUI();
@@ -418,6 +442,31 @@
         enqueueInstall(name, scope);
       });
 
+      detailsLaunchBtn?.addEventListener('click', async () => {
+        const name = detailsLaunchBtn.dataset.name;
+        if (!name) return;
+        detailsLaunchBtn.classList.add('loading');
+        detailsLaunchBtn.disabled = true;
+        // Same floor as the list view (4.5 s): apps can take a while to appear,
+        // and the launch itself returns in ~14 ms.
+        const spinMs = (typeof window !== 'undefined' && window.LAUNCH_SPINNER_MIN_MS) || 4500;
+        const minSpinner = new Promise((resolve) => setTimeout(resolve, spinMs));
+        try {
+          const [result] = await Promise.all([window.electronAPI.launchApp(name), minSpinner]);
+          if (result && result.ok) {
+            showToast(t('toast.launched', { name }));
+          } else {
+            const reason = (result && result.error) || t('error.unknown');
+            showToast(t('toast.launchFailed', { name, reason }));
+          }
+        } catch (error) {
+          showToast(t('toast.launchFailed', { name, reason: error?.message || t('error.unknown') }));
+        } finally {
+          detailsLaunchBtn.classList.remove('loading');
+          detailsLaunchBtn.disabled = false;
+        }
+      });
+
       detailsUninstallBtn?.addEventListener('click', async () => {
         const name = detailsUninstallBtn.getAttribute('data-name');
         if (!name) return;
@@ -443,6 +492,13 @@
         detailsUninstallBtn.classList.remove('loading');
         detailsUninstallBtn.disabled = false;
         detailsUninstallBtn.hidden = true;
+        // The app is no longer installed: the Launch button must go away too,
+        // otherwise it stays until the view is reopened.
+        if (detailsLaunchBtn) {
+          detailsLaunchBtn.hidden = true;
+          detailsLaunchBtn.classList.remove('loading');
+          detailsLaunchBtn.disabled = false;
+        }
         if (detailsInstallBtn) {
           detailsInstallBtn.hidden = false;
           detailsInstallBtn.classList.remove('loading');

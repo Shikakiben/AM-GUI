@@ -1,4 +1,5 @@
-// Renderer tests: buildTile, icon fallback, search/filter integrity
+// Renderer tests: buildTile, icon fallback.
+// Search/filter matching is covered against the real module in searchMatch.test.js.
 
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
@@ -161,59 +162,5 @@ describe('icon URL fallback', () => {
     const img = tile.querySelector('img');
     assert.ok(img, 'img must exist');
     assert.strictEqual(img.getAttribute('loading'), 'lazy', 'should have lazy loading');
-  });
-});
-
-describe('search/filter', () => {
-  const allApps = [
-    { name: 'firefox', installed: true, desc: 'Web browser', scope: 'user' },
-    { name: 'vlc', installed: false, desc: 'Media player', scope: null },
-    { name: 'gimp', installed: true, desc: 'Image editor', scope: 'system' },
-    { name: 'brave', installed: true, desc: 'Privacy browser', scope: 'user' },
-  ];
-
-  function filterByQuery(apps, query) {
-    if (!query) return apps;
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (!words.length) return apps;
-    return apps.filter(app => {
-      const name = String(app.name || '').toLowerCase();
-      const desc = String(app.desc || '').toLowerCase();
-      return words.every(w => name.includes(w) || desc.includes(w));
-    });
-  }
-
-  function filterInstalled(apps) {
-    return apps.filter(a => a && a.installed);
-  }
-
-  it('filters installed apps correctly', () => {
-    const result = filterInstalled(allApps);
-    assert.strictEqual(result.length, 3);
-    assert.ok(result.every(a => a.installed));
-  });
-
-  it('filters by single word query', () => {
-    const result = filterByQuery(allApps, 'browser');
-    assert.strictEqual(result.length, 2);
-    assert.ok(result.find(a => a.name === 'firefox'));
-    assert.ok(result.find(a => a.name === 'brave'));
-  });
-
-  it('filters by multi-word query (AND logic)', () => {
-    const result = filterByQuery(allApps, 'privacy browser');
-    assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].name, 'brave');
-  });
-
-  it('returns all apps for empty query', () => {
-    const result = filterByQuery(allApps, '');
-    assert.strictEqual(result.length, 4);
-  });
-
-  it('case-insensitive search', () => {
-    const result = filterByQuery(allApps, 'GIMP');
-    assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].name, 'gimp');
   });
 });

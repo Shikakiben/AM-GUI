@@ -6,7 +6,7 @@ if (xdgBinHome && !process.env.PATH.split(':').includes(xdgBinHome)) {
   process.env.PATH = `${process.env.PATH}:${xdgBinHome}`;
 }
 
-const { app, BrowserWindow, ipcMain, Menu, protocol, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, protocol, shell, session, net, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -25,7 +25,10 @@ const { registerSandboxHandlers } = require('./src/main/sandbox');
 const { registerInstallHandlers } = require('./src/main/install');
 const { registerAppListHandlers } = require('./src/main/appList');
 const { registerUninstallHandler } = require('./src/main/uninstall');
+const { registerLaunchHandlers } = require('./src/main/launch');
 const { PLA_INSTALL_SCHEME, extractPlaInstallUrl, parsePlaInstallUrl } = require('./src/main/plaInstall');
+const { createProxySupport, looksLikeProxyAuthFailure } = require('./src/main/proxy');
+const { createProxyCredentialStore, readSystemCredentials } = require('./src/main/proxyCredentials');
 
 const errorLogPath = path.join(app.getPath('userData'), 'error.log');
 function logGlobalError(err) {
@@ -41,6 +44,7 @@ if (app.setName) app.setName('AM-GUI');
 
 let mainWindow = null;
 let currentLocale = 'en';
+let currentProxyHost = ''; // shown in the proxy authentication window
 const activeInstalls = new Map();
 const activeUpdates = new Map();
 const passwordWaiters = new Map();
@@ -205,7 +209,168 @@ app.on('open-url', (event, url) => {
 });
 
 // Register IPC handlers
-const deps = { tErr, detectPackageManager, invalidatePackageManagerCache, passwordWaiters, activeInstalls, activeUpdates, installAppManAuto, isExternalUpdateRunning, fsp, userDataPath: app.getPath('userData') };
+// The proxy password is asked for when the proxy demands it, like a browser
+// does. It is kept in memory for the session, and only written to disk when the
+// user ticks the box — encrypted by the system keyring, never in clear.
+const proxyCredentialStore = createProxyCredentialStore({
+  safeStorage,
+  filePath: path.join(app.getPath('userData'), 'proxy-auth.json')
+});
+let proxyPromptSeq = 0;
+let currentProxyPromptId = null;
+// Resolved when the renderer says it can receive messages. Anything sent before
+// that is dropped by Electron without a word, so the prompt must wait for it.
+let rendererReadyResolve = null;
+const rendererReady = new Promise((resolve) => { rendererReadyResolve = resolve; });
+ipcMain.on('renderer-ready', () => { try { rendererReadyResolve?.(); } catch (_) {} });
+const RENDERER_READY_TIMEOUT_MS = 15000;
+async function askProxyCredentials() {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return null;
+  const id = `proxy-${++proxyPromptSeq}`;
+  // Knowing whether the password can be encrypted may need the keyring, which
+  // is asynchronous. It is read before the dialog opens, so the label is right.
+  let encrypted = false;
+  try { encrypted = await proxyCredentialStore.canStore(); } catch (_) { encrypted = false; }
+  // Wait for the page to be able to listen, with a bound so a broken renderer
+  // cannot block authentication for ever. The bound is cleared as soon as the
+  // renderer answers, so it never keeps the process alive for nothing.
+  let readyTimer = null;
+  try {
+    await Promise.race([
+      rendererReady,
+      new Promise((resolve) => { readyTimer = setTimeout(resolve, RENDERER_READY_TIMEOUT_MS); })
+    ]);
+  } finally {
+    if (readyTimer) clearTimeout(readyTimer);
+  }
+  if (win.isDestroyed()) return null;
+  return new Promise((resolve) => {
+    let settled = false;
+    currentProxyPromptId = id;
+    const finish = (answer) => {
+      if (settled) return;
+      settled = true;
+      if (currentProxyPromptId === id) currentProxyPromptId = null;
+      passwordWaiters.delete(id);
+      resolve(answer);
+    };
+    passwordWaiters.set(id, (payload) => {
+      if (payload && typeof payload === 'object' && payload.username) {
+        const credentials = { username: payload.username, password: payload.password || '' };
+        // Ticking the box stores it; unticking it forgets a previous one.
+        if (payload.remember) {
+          proxyCredentialStore.save(credentials).catch(() => {});
+        } else {
+          proxyCredentialStore.clear();
+        }
+        finish(credentials);
+      } else {
+        finish(null);
+      }
+    });
+    try {
+      win.webContents.send('password-prompt', {
+        id,
+        kind: 'proxy',
+        host: currentProxyHost || '',
+        // The box is always offered; `encrypted` decides whether the label
+        // carries the "no encryption available" warning.
+        canRemember: true,
+        encrypted
+      });
+    } catch (_) {
+      finish(null);
+    }
+  });
+}
+
+const proxySupport = createProxySupport({
+  getSession: () => (typeof session !== 'undefined' ? session.defaultSession : null),
+  askCredentials: askProxyCredentials,
+  request: (url) => net.request(url),
+  // Read on first use: safeStorage is only readable once the app is ready.
+  getInitialCredentials: () => proxyCredentialStore.load(),
+  getSystemCredentials: () => readSystemCredentials(),
+  clearAuthCache: () => {
+    const ses = typeof session !== 'undefined' ? session.defaultSession : null;
+    if (ses && typeof ses.clearAuthCache === 'function') return ses.clearAuthCache();
+    return Promise.resolve();
+  },
+  onCredentialsRefused: () => proxyCredentialStore.clear(),
+  onPromptTimeout: () => {
+    // Give up on the dialog: close it and forget the waiter, or the window would
+    // stay on screen with nothing left to receive the answer.
+    const id = currentProxyPromptId;
+    if (!id) return;
+    currentProxyPromptId = null;
+    passwordWaiters.delete(id);
+    try { mainWindow?.webContents?.send('password-prompt-dismiss', { id }); } catch (_) {}
+  },
+  onAuthenticated: () => {
+    // Retry what failed while the password was missing.
+    try { mainWindow?.webContents?.send('proxy-authenticated'); } catch (_) {}
+  },
+  onProxyChallenge: (authInfo) => {
+    currentProxyHost = [authInfo?.host, authInfo?.port].filter(Boolean).join(':');
+  }
+});
+
+// Every main-process download (icons, categories, AppMan) goes through
+// Chromium's network stack, which follows the proxy the machine is configured
+// with. net.fetch cannot raise the password prompt by itself (measured), so the
+// first failure asks for it once and then retries with Chromium's cached answer.
+//
+// The environment proxy is applied here, not on the startup path: a slow
+// resolver must never delay the window. Downloads wait for it, the user does not.
+let envProxyReady = null;
+function ensureEnvProxy() {
+  if (!envProxyReady) envProxyReady = proxySupport.configureFromEnvironment().catch(() => false);
+  return envProxyReady;
+}
+
+// A download must not hang for ever: a proxy can accept the connection and then
+// stay silent. The icon cache sets its own 15 s bound; everything else gets this
+// one, unless the caller asked for something else.
+const DEFAULT_NET_TIMEOUT_MS = 20000;
+
+async function netFetch(input, init) {
+  await ensureEnvProxy();
+  const url = typeof input === 'string' ? input : input?.url;
+  const retryWithAuth = async () => {
+    if (!url) return false;
+    try { return await proxySupport.ensureProxyAuth(url); } catch (_) { return false; }
+  };
+
+  // One attempt, with a bound. The timer is cleared as soon as the request
+  // settles, so it never keeps the process alive for nothing.
+  const attempt = async () => {
+    if (init && init.signal) return net.fetch(input, init); // caller owns the timeout
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DEFAULT_NET_TIMEOUT_MS);
+    try {
+      return await net.fetch(input, { ...(init || {}), signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let first;
+  try {
+    first = await attempt();
+  } catch (error) {
+    // A plain network failure must not look like a proxy password problem.
+    if (!looksLikeProxyAuthFailure(error)) throw error;
+    if (!(await retryWithAuth())) throw error;
+    return attempt();
+  }
+  if (!first || first.status !== 407) return first;
+  try { await first.body?.cancel?.(); } catch (_) {}
+  if (!(await retryWithAuth())) return first;
+  return attempt();
+}
+
+const deps = { tErr, detectPackageManager, invalidatePackageManagerCache, passwordWaiters, activeInstalls, activeUpdates, installAppManAuto: (opts) => installAppManAuto({ ...opts, fetch: netFetch }), isExternalUpdateRunning, fsp, userDataPath: app.getPath('userData') };
 registerGpuHandlers(ipcMain, app);
 registerUpdatesHandlers(ipcMain, deps);
 
@@ -236,6 +401,7 @@ registerSandboxHandlers(ipcMain, deps);
 registerInstallHandlers(ipcMain, deps);
 registerAppListHandlers(ipcMain, deps);
 registerUninstallHandler(ipcMain, deps);
+registerLaunchHandlers(ipcMain, { tErr });
 
 // Apps cache (speeds up cold start)
 ipcMain.handle('invalidate-apps-cache', async () => {
@@ -244,8 +410,8 @@ ipcMain.handle('invalidate-apps-cache', async () => {
   return { ok: true };
 });
 
-const iconCacheManager = createIconCacheManager(app);
-registerCategoryHandlers(ipcMain, app.getPath('userData'));
+const iconCacheManager = createIconCacheManager(app, { fetch: netFetch });
+registerCategoryHandlers(ipcMain, app.getPath('userData'), { fetch: netFetch });
 
 ipcMain.handle('purge-icons-cache', async () => iconCacheManager.purgeCache());
 
@@ -259,9 +425,12 @@ ipcMain.handle('set-tray-locale', (_event, locale) => {
 // Sync AM/AppMan locale (opt-in from the renderer settings)
 ipcMain.handle('sync-am-locale', (_event, lang) => translatePackageManagerLocale(lang));
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   try { iconCacheManager.registerProtocol(protocol); } catch (e) { console.warn('appicon protocol failed:', e); }
   registerPlaInstallProtocol();
+  // Proxy: answer the proxy's password challenge like a browser does. The
+  // window is created first, always: nothing network-related may delay it.
+  try { proxySupport.installLoginHandler(app); } catch (e) { console.warn('proxy login handler failed:', e); }
   const win = createWindow();
   // Deliver a pending pla-install:// request once the page has finished loading
   win.webContents.on('did-finish-load', () => {

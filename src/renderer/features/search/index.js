@@ -130,19 +130,90 @@
     return base.filter(app => app && app.category === category);
   }
 
+  // Matching (issue #100): a query word must start a word of the app name or
+  // of its short description. Plain substring matching made "ver" match
+  // "server", "archiver" or "every", which flooded the results with apps that
+  // had nothing to do with the query. Text is folded (case and accents) and
+  // punctuation acts as a word separator, so "7-Zip" counts as "7 zip".
+  const COMBINING_MARKS = /[\u0300-\u036f]/g;
+
+  function foldText(value) {
+    return String(value || '')
+      .normalize('NFD')
+      .replace(COMBINING_MARKS, '')
+      .toLowerCase();
+  }
+
+  function searchKey(value) {
+    return foldText(value).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  }
+
+  // Lower score = better match:
+  // 0 exact name, 1 name prefix, 2 every query word in the name,
+  // 3 words split between name and description, 4 description only.
+  // null means the app does not match.
+  function scoreApp(data, words, queryKey) {
+    const { nameKey, nameTokens, descTokens } = data;
+    const inName = (word) => nameTokens.some((token) => token.startsWith(word));
+    const inDesc = (word) => descTokens.some((token) => token.startsWith(word));
+    if (!words.every((word) => inName(word) || inDesc(word))) return null;
+    if (nameKey === queryKey) return 0;
+    if (nameKey.startsWith(queryKey)) return 1;
+    if (words.every(inName)) return 2;
+    if (words.some(inName)) return 3;
+    return 4;
+  }
+
+  // Folded name/description per app object. A search runs on every keystroke
+  // (debounced) over ~9 000 apps: folding once per app keeps that cheap.
+  // WeakMap so a refreshed app list is collected normally.
+  const appSearchCache = new WeakMap();
+
+  function appSearchData(app) {
+    if (!app || typeof app !== 'object') {
+      return { nameKey: '', nameTokens: [], descTokens: [] };
+    }
+    const cached = appSearchCache.get(app);
+    if (cached) return cached;
+    const nameKey = searchKey(app.name);
+    const descKey = searchKey(app.desc);
+    const data = {
+      nameKey,
+      nameTokens: nameKey ? nameKey.split(' ') : [],
+      descTokens: descKey ? descKey.split(' ') : []
+    };
+    appSearchCache.set(app, data);
+    return data;
+  }
+
+  // Filters and ranks apps for a query. Name matches always come before
+  // description-only matches, so the app someone typed ("ver" -> vermouth)
+  // is on the first screen even in a 9 000 app catalog.
+  function matchApps(apps, query) {
+    const list = Array.isArray(apps) ? apps : [];
+    const queryKey = searchKey(query);
+    if (!queryKey) return list.slice();
+    const words = queryKey.split(' ');
+    const scored = [];
+    for (const app of list) {
+      if (!app) continue;
+      const data = appSearchData(app);
+      const score = scoreApp(data, words, queryKey);
+      if (score === null) continue;
+      scored.push({ app, score, nameKey: data.nameKey });
+    }
+    // ASCII keys, not localeCompare: sorting thousands of results on a
+    // single letter query is otherwise the slowest part of the search.
+    scored.sort((a, b) => a.score - b.score
+      || (a.nameKey < b.nameKey ? -1 : a.nameKey > b.nameKey ? 1 : 0));
+    return scored.map((entry) => entry.app);
+  }
+
   function filterByQuery(base) {
     if (!searchMode || !searchInput) return base;
-    const raw = searchInput.value || '';
-    const trimmed = raw.trim();
+    const trimmed = String(searchInput.value || '').trim();
     if (!trimmed) return base;
-    const words = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
-    if (!words.length) return base;
-    return base.filter(app => {
-      if (!app) return false;
-      const name = String(app.name || '').toLowerCase();
-      const desc = String(app.desc || '').toLowerCase();
-      return words.every(word => name.includes(word) || desc.includes(word));
-    });
+    return matchApps(base, trimmed);
   }
 
   function applySearchInternal() {
@@ -275,5 +346,5 @@
     });
   }
 
-  namespace.search = Object.freeze({ init });
+  namespace.search = Object.freeze({ init, matchApps });
 })();

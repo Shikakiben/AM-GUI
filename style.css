@@ -7,7 +7,11 @@
   display: flex;
   gap: 12px;
   box-shadow: var(--shadow);
-  min-height: 0;
+  /* Height of a real tile in grid view, measured with the icons loaded. A
+     skeleton shorter than the tile it becomes makes the page grow on every
+     hydration, which shifts whatever is on screen. Keep these in sync with the
+     per-mode values below if a tile's padding or icon size changes. */
+  min-height: 88px;
   height: auto;
   max-height: none;
   align-items: flex-start;
@@ -26,7 +30,7 @@ body.view-list .app-tile-skeleton {
   margin: 0;
   align-items: center;
   gap: 14px;
-  min-height: 0;
+  min-height: 66px;
 }
 
 body.view-icons .app-tile-skeleton {
@@ -34,7 +38,7 @@ body.view-icons .app-tile-skeleton {
   align-items: center;
   text-align: center;
   padding: 18px 10px;
-  min-height: 0;
+  min-height: 142px;
 }
 
 body.view-cards .app-tile-skeleton {
@@ -43,7 +47,7 @@ body.view-cards .app-tile-skeleton {
   padding: 18px;
   border-radius: 18px;
   position: relative;
-  min-height: 0;
+  min-height: 138px;
 }
 
 /* Optionnel : squelette visuel (barre grise) */
@@ -640,14 +644,14 @@ body.details-mode .scroll-shell { top:calc(var(--header-h) + var(--subbar-h)); }
 .btn { cursor: pointer; border: none; border-radius: 10px; padding: 8px 12px; font-weight: 500; }
 .btn-primary { background: var(--primary); color: #fff; }
 .btn-primary:hover { background: var(--primary-600); }
-.btn-primary#detailsInstallBtn { background:#e3f1fd; color:#0b4d85; border:1px solid #b5d7f4; font-weight:600; }
-.btn-primary#detailsInstallBtn:hover { background:#cfe4f5; }
-.btn-primary#detailsInstallBtn:active { background:#bad3e9; }
-.btn-primary#detailsInstallBtn:focus-visible { outline:2px solid #5ba8ea; outline-offset:2px; }
+.btn-primary#detailsInstallBtn, .btn-primary#detailsLaunchBtn { background:#e3f1fd; color:#0b4d85; border:1px solid #b5d7f4; font-weight:600; }
+.btn-primary#detailsInstallBtn:hover, .btn-primary#detailsLaunchBtn:hover { background:#cfe4f5; }
+.btn-primary#detailsInstallBtn:active, .btn-primary#detailsLaunchBtn:active { background:#bad3e9; }
+.btn-primary#detailsInstallBtn:focus-visible, .btn-primary#detailsLaunchBtn:focus-visible { outline:2px solid #5ba8ea; outline-offset:2px; }
 @media (prefers-color-scheme: dark){
-  .btn-primary#detailsInstallBtn { background:#1f3344; color:#8ec7ff; border:1px solid #2c4861; }
-  .btn-primary#detailsInstallBtn:hover { background:#203b52; }
-  .btn-primary#detailsInstallBtn:active { background:#1b3245; }
+  .btn-primary#detailsInstallBtn, .btn-primary#detailsLaunchBtn { background:#1f3344; color:#8ec7ff; border:1px solid #2c4861; }
+  .btn-primary#detailsInstallBtn:hover, .btn-primary#detailsLaunchBtn:hover { background:#203b52; }
+  .btn-primary#detailsInstallBtn:active, .btn-primary#detailsLaunchBtn:active { background:#1b3245; }
 }
 /* Bouton Mettre à jour (soft blue) */
 .btn-primary#runUpdatesBtn { background:#e3f1fd; color:#0b4d85; border:1px solid #b5d7f4; font-weight:600; }
@@ -851,17 +855,17 @@ body.view-list .app-tile .tile-name { width:220px; white-space:nowrap; overflow:
 body.view-list .app-tile .tile-short { flex:1; max-height:none; }
 body.view-list .app-tile .actions { margin-left:auto; display:flex; gap:6px; }
 body.view-list .app-tile .actions .inline-action { border:1px solid var(--border); background:var(--card); color:var(--fg); padding:6px 10px; font-size:12px; border-radius:8px; cursor:pointer; }
-body.view-list .app-tile .actions .inline-action.install { background:#e3f1fd; color:#0b4d85; border-color:#b5d7f4; font-weight:600; transition:background .18s, border-color .18s, color .18s, box-shadow .18s; }
-body.view-list .app-tile .actions .inline-action.install:hover { background:#cfe4f5; border-color:#9bc6ea; }
-body.view-list .app-tile .actions .inline-action.install:active { background:#bad3e9; }
-body.view-list .app-tile .actions .inline-action.install:focus-visible { outline:2px solid #5ba8ea; outline-offset:2px; }
+body.view-list .app-tile .actions .inline-action.install, body.view-list .app-tile .actions .inline-action.launch { background:#e3f1fd; color:#0b4d85; border-color:#b5d7f4; font-weight:600; transition:background .18s, border-color .18s, color .18s, box-shadow .18s; }
+body.view-list .app-tile .actions .inline-action.install:hover, body.view-list .app-tile .actions .inline-action.launch:hover { background:#cfe4f5; border-color:#9bc6ea; }
+body.view-list .app-tile .actions .inline-action.install:active, body.view-list .app-tile .actions .inline-action.launch:active { background:#bad3e9; }
+body.view-list .app-tile .actions .inline-action.install:focus-visible, body.view-list .app-tile .actions .inline-action.launch:focus-visible { outline:2px solid #5ba8ea; outline-offset:2px; }
 body.view-list .app-tile .actions .inline-action.queue-remove { background:transparent; color:var(--muted); border:1px solid var(--border); font-weight:600; }
 body.view-list .app-tile .actions .inline-action.queue-remove:hover { background:var(--border); }
 body.view-list .app-tile .actions .inline-action.queue-remove:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
 @media (prefers-color-scheme: dark){
-  body.view-list .app-tile .actions .inline-action.install { background:#1f3344; color:#8ec7ff; border-color:#2c4861; }
-  body.view-list .app-tile .actions .inline-action.install:hover { background:#203b52; }
-  body.view-list .app-tile .actions .inline-action.install:active { background:#1b3245; }
+  body.view-list .app-tile .actions .inline-action.install, body.view-list .app-tile .actions .inline-action.launch { background:#1f3344; color:#8ec7ff; border-color:#2c4861; }
+  body.view-list .app-tile .actions .inline-action.install:hover, body.view-list .app-tile .actions .inline-action.launch:hover { background:#203b52; }
+  body.view-list .app-tile .actions .inline-action.install:active, body.view-list .app-tile .actions .inline-action.launch:active { background:#1b3245; }
 }
 body.view-list .app-tile .actions .inline-action.uninstall {
   position:relative;
@@ -1082,6 +1086,45 @@ body.view-cards .app-tile .tile-short { font-size:13px; max-height:4.1em; overfl
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
+}
+
+/* Launch button (issue #97): while an app starts, the label is hidden so the
+   spinner reads as "working" instead of overlapping the text. The minimum
+   duration (see launchSpin in renderer.js) keeps it visible even when the app
+   starts in a few milliseconds, which it usually does. */
+#detailsLaunchBtn.loading {
+  color: transparent;
+  pointer-events: none;
+}
+#detailsLaunchBtn.loading::after {
+  color: #0b4d85;
+}
+@media (prefers-color-scheme: dark) {
+  #detailsLaunchBtn.loading::after { color: #8ec7ff; }
+}
+body.view-list .app-tile .actions .inline-action.launch.loading {
+  position: relative;
+  color: transparent;
+  pointer-events: none;
+  /* No fade: the existing colour transition would keep the label readable for
+     ~160 ms while the spinner is already turning (verified by sampling). */
+  transition: none;
+}
+body.view-list .app-tile .actions .inline-action.launch.loading::after {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border: 2px solid #0b4d85;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+}
+@media (prefers-color-scheme: dark) {
+  body.view-list .app-tile .actions .inline-action.launch.loading::after { border-color: #8ec7ff; border-right-color: transparent; }
 }
 
 @keyframes spin {
@@ -1533,6 +1576,12 @@ body.pm-popup-open { overflow: hidden; }
 .password-modal .password-input { width:100%; padding:0.5em; margin-bottom:1em; font-size:1em; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); }
 .password-modal .password-error { color:#c00; display:none; margin-bottom:1em; }
 .password-modal .modal-actions { display:flex; gap:0.5em; justify-content:flex-end; }
+.password-modal .password-remember { display:flex; align-items:flex-start; gap:0.5em; margin:-0.25em 0 1em 0; font-size:0.9em; color:var(--text-secondary); cursor:pointer; }
+.password-modal .password-remember input { margin-top:0.15em; accent-color:var(--primary); flex-shrink:0; }
+/* No keyring on this machine: the password would be stored in clear. Said in
+   red, where the user cannot miss it. */
+.password-modal .password-remember-warning { color:#e5484d; font-weight:600; }
+.password-modal .password-remember-warning::before { content:'⚠'; flex-shrink:0; }
 
 /* Focus: inputs in modals (password, confirmations, etc.) */
 .password-modal .password-input:focus,

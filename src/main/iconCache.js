@@ -2,18 +2,37 @@ const path = require('path');
 const fs = require('fs');
 const undici = require('undici');
 
-function createIconCacheManager(app) {
+function createIconCacheManager(app, options = {}) {
   if (!app || typeof app.getPath !== 'function') {
     throw new Error('Electron app instance is required to manage the icon cache.');
   }
 
-  const fetch = undici.fetch;
+  // The caller passes main.js's netFetch, so icons go through Chromium's own
+  // network stack: the machine's proxy, and its authentication, just work.
+  // undici.fetch remains the fallback for callers that pass nothing (tests).
+  const fetch = typeof options.fetch === 'function' ? options.fetch : undici.fetch;
   let AbortControllerCtor = globalThis.AbortController || undici.AbortController || null;
   try { if (!AbortControllerCtor) AbortControllerCtor = require('abort-controller'); } catch (_) {}
 
-  const ICON_TTL_MS = 24 * 3600 * 1000;
-  const MAX_CACHE_SIZE_BYTES = 50 * 1024 * 1024;
+  // Icons for applications barely ever change. With stale-while-revalidate in
+  // registerProtocol, this only controls how often a background refresh is
+  // attempted, not whether a cached icon can be served: 24h made every icon
+  // older than a day pay a full network round trip (measured 271-402 ms) for a
+  // file that was already on disk.
+  const ICON_TTL_MS = 30 * 24 * 3600 * 1000;
+  // 8930 icons at a measured 11.4 KB each need ~102 MB. At 50 MB the cache held
+  // about 4400 of them and evicted icons it had just downloaded, so scrolling
+  // back up re-downloaded them. 120 MB holds ~10750 icons: the whole set plus
+  // room for ~1800 more applications.
+  const MAX_CACHE_SIZE_BYTES = 120 * 1024 * 1024;
+  // Refreshing must not recreate the request storm that the 407 handling fixed:
+  // a handful at a time, and never the same icon twice in a short window.
+  const REFRESH_CONCURRENCY = 4;
+  const REFRESH_RETRY_MS = 10 * 60 * 1000;
   const inFlightDownloads = new Map();
+  const recentRefreshes = new Map();
+  let refreshActive = 0;
+  const refreshQueue = [];
 
   let iconsCacheDir = null;
   let blankIconPath = null;
@@ -47,12 +66,66 @@ function createIconCacheManager(app) {
     }
   }
 
-  function saveIconsMeta() {
+  // Writing this file costs ~3.4 ms and rewrites ~483 KB, and it was done
+  // synchronously once per downloaded icon. At the measured peak of 50-70
+  // icons/s that alone saturated the main process, which is also the thread
+  // serving appicon:// — so icons arrived late and the window stuttered.
+  // Coalesce the writes instead: the file is a cache, losing the last second
+  // of it on a crash costs nothing.
+  let metaSaveTimer = null;
+
+  function saveIconsMetaNow() {
     try {
       if (!iconsMetaPath) return;
       fs.writeFileSync(iconsMetaPath + '.tmp', JSON.stringify(iconsMeta || {}, null, 2));
       fs.renameSync(iconsMetaPath + '.tmp', iconsMetaPath);
     } catch (_) {}
+  }
+
+  function saveIconsMeta() {
+    if (metaSaveTimer) return;
+    metaSaveTimer = setTimeout(() => {
+      metaSaveTimer = null;
+      saveIconsMetaNow();
+    }, 1200);
+    if (typeof metaSaveTimer.unref === 'function') metaSaveTimer.unref();
+  }
+
+  function flushIconsMeta() {
+    if (metaSaveTimer) {
+      clearTimeout(metaSaveTimer);
+      metaSaveTimer = null;
+    }
+    saveIconsMetaNow();
+  }
+
+  try { app.on('before-quit', flushIconsMeta); } catch (_) {}
+
+  // Scanning the cache costs ~22.6 ms (3027 png, 33.5 MB). It ran after every
+  // single download, which is the other half of the main-process saturation.
+  // Track the total in memory and only scan when the limit is actually reached.
+  let cacheTotalBytes = null;
+
+  function measureCacheBytes() {
+    try {
+      ensureIconCacheSetup();
+      let total = 0;
+      for (const f of fs.readdirSync(iconsCacheDir)) {
+        if (!f.endsWith('.png') || f === path.basename(blankIconPath)) continue;
+        try { total += fs.statSync(path.join(iconsCacheDir, f)).size; } catch (_) {}
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function maybePruneCache(addedBytes) {
+    if (cacheTotalBytes === null) cacheTotalBytes = measureCacheBytes();
+    cacheTotalBytes += addedBytes || 0;
+    if (cacheTotalBytes <= MAX_CACHE_SIZE_BYTES) return;
+    pruneCache();
+    cacheTotalBytes = measureCacheBytes();
   }
 
   function pruneCache() {
@@ -81,7 +154,8 @@ function createIconCacheManager(app) {
         } catch (_) {}
         if (total <= MAX_CACHE_SIZE_BYTES) break;
       }
-      saveIconsMeta();
+      // Files were just deleted: persist that now rather than on the debounce.
+      saveIconsMetaNow();
     } catch (_) {}
   }
 
@@ -95,23 +169,26 @@ function createIconCacheManager(app) {
     }
   }
 
-  function downloadIconToCache(fileName) {
+  function downloadIconToCache(fileName, options = {}) {
     ensureIconCacheSetup();
     const dest = path.join(iconsCacheDir, fileName);
     if (inFlightDownloads.has(fileName)) return inFlightDownloads.get(fileName);
+    const force = options.force === true;
 
     const p = new Promise((resolve) => {
-      try {
-        const st = fs.statSync(dest);
-        if (st.size > 200 && !isExpired(dest)) {
-          iconsMeta = iconsMeta || {};
-          iconsMeta[fileName] = iconsMeta[fileName] || {};
-          iconsMeta[fileName].size = st.size;
-          iconsMeta[fileName].mtime = Date.now();
-          saveIconsMeta();
-          return resolve(dest);
-        }
-      } catch (_) {}
+      if (!force) {
+        try {
+          const st = fs.statSync(dest);
+          if (st.size > 200 && !isExpired(dest)) {
+            iconsMeta = iconsMeta || {};
+            iconsMeta[fileName] = iconsMeta[fileName] || {};
+            iconsMeta[fileName].size = st.size;
+            iconsMeta[fileName].mtime = Date.now();
+            saveIconsMeta();
+            return resolve(dest);
+          }
+        } catch (_) {}
+      }
 
       const logPath = path.join(iconsCacheDir, 'download.log');
       const MAX_LOG_SIZE = 5 * 1024 * 1024;
@@ -148,13 +225,16 @@ function createIconCacheManager(app) {
       const maxAttempts = 3;
       let attempt = 0;
 
-      function onFail(reason) {
-        if (attempt < maxAttempts) {
+      function onFail(reason, options = {}) {
+        // A 407 means the proxy wants a password: repeating the same request
+        // cannot help, and it produced 97 requests in 40 s in a measured test.
+        const noRetry = options.noRetry === true;
+        if (attempt < maxAttempts && !noRetry) {
           const delay = 300 * Math.pow(2, attempt - 1);
           appendLog(`${fileName} will retry in ${delay}ms (reason: ${reason})`);
           setTimeout(tryDownload, delay);
         } else {
-          appendLog(`${fileName} failed after ${attempt} attempts (reason: ${reason})`);
+          appendLog(`${fileName} failed after ${attempt} attempt(s) (reason: ${reason})`);
           iconsMeta = iconsMeta || {};
           iconsMeta[fileName] = iconsMeta[fileName] || {};
           iconsMeta[fileName].lastError = String(reason);
@@ -198,7 +278,14 @@ function createIconCacheManager(app) {
             }
             if (res.status !== 200) {
               appendLog(`${fileName} HTTP ${res.status}`);
-              return onFail(`http ${res.status}`);
+              // A 4xx means the request itself was wrong: the icon does not
+              // exist upstream (404), or the proxy wants a password (407).
+              // Repeating it cannot succeed, and it showed in the log: 479
+              // requests spent on 159 icons that will never load. 408 and 429
+              // are the two 4xx that really are temporary.
+              const permanent = res.status >= 400 && res.status < 500
+                && res.status !== 408 && res.status !== 429;
+              return onFail(`http ${res.status}`, { noRetry: permanent });
             }
 
             const tmpPath = dest + '.tmp';
@@ -221,7 +308,7 @@ function createIconCacheManager(app) {
               iconsMeta = iconsMeta || {};
               iconsMeta[fileName] = newMeta;
               saveIconsMeta();
-              pruneCache();
+              maybePruneCache(stat.size);
               appendLog(`${fileName} downloaded OK (${stat.size} bytes)`);
               return resolve(dest);
             } catch (e) {
@@ -244,6 +331,32 @@ function createIconCacheManager(app) {
     return p;
   }
 
+  // Stale-while-revalidate. The file on disk is served immediately whatever its
+  // age, and a refresh is queued behind it. This is what makes a second visit to
+  // an application instant instead of a 300 ms network round trip.
+  function refreshIconInBackground(fileName) {
+    if (inFlightDownloads.has(fileName)) return;
+    const last = recentRefreshes.get(fileName);
+    if (last && Date.now() - last < REFRESH_RETRY_MS) return;
+    if (refreshQueue.indexOf(fileName) !== -1) return;
+    recentRefreshes.set(fileName, Date.now());
+    refreshQueue.push(fileName);
+    pumpRefreshQueue();
+  }
+
+  function pumpRefreshQueue() {
+    while (refreshActive < REFRESH_CONCURRENCY && refreshQueue.length) {
+      const fileName = refreshQueue.shift();
+      refreshActive++;
+      downloadIconToCache(fileName, { force: true })
+        .catch(() => {})
+        .then(() => {
+          refreshActive--;
+          pumpRefreshQueue();
+        });
+    }
+  }
+
   function registerProtocol(protocol) {
     if (!protocol) throw new Error('protocol module is required to register appicon://');
     ensureIconCacheSetup();
@@ -257,7 +370,12 @@ function createIconCacheManager(app) {
         const localPath = path.join(iconsCacheDir, urlPath);
         try {
           const st = fs.statSync(localPath);
-          if (st.size > 200 && !isExpired(localPath)) return callback(localPath);
+          if (st.size > 200) {
+            // Serve what is on disk, then revalidate behind it. Blocking here on
+            // an expired file made a cached icon cost as much as a missing one.
+            if (isExpired(localPath)) refreshIconInBackground(urlPath);
+            return callback(localPath);
+          }
         } catch (_) {}
         downloadIconToCache(urlPath).then((result) => {
           if (result) return callback(result);
